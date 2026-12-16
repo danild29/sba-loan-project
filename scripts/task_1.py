@@ -22,7 +22,13 @@ def load_parquet(key: str) -> pd.DataFrame:
 def run() -> None:
     raw_path = "/opt/airflow/data/SBAnational.csv"
     logger.info("Reading raw dataset from %s", raw_path)
-    df = pd.read_csv(raw_path, encoding="utf-8-sig")
+    # в ApprovalFY есть метки вроде 1976A, без строкового типа pyarrow падает
+    df = pd.read_csv(
+        raw_path,
+        encoding="utf-8-sig",
+        dtype={"ApprovalFY": "string"},
+        low_memory=False,
+    )
     logger.info("Loaded raw dataset: %s rows, %s columns", *df.shape)
     save_parquet(df, "task_1/raw.parquet")
     logger.info("Saved task_1/raw.parquet to MinIO")

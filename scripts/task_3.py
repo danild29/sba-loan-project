@@ -1,17 +1,25 @@
-from common import get_logger
+from botocore.exceptions import ClientError
+
+from cleaning import clean_sba_data
+from common import get_bucket, get_logger, get_s3_client
 from task_1 import load_parquet, save_parquet
 
 logger = get_logger("task_3")
 
 
 def run() -> None:
-    df = load_parquet("task_2/enriched.parquet")
-    logger.info("Loaded task_2/enriched.parquet: %s rows", len(df))
+    s3 = get_s3_client()
+    try:
+        s3.head_object(Bucket=get_bucket(), Key="task_2/enriched.parquet")
+        source_key = "task_2/enriched.parquet"
+    except ClientError:
+        # пока обогащение не собрано, берём сырые данные из первой задачи
+        source_key = "task_1/raw.parquet"
 
-    # TODO: handle missing values, outliers, encode categories,
-    # create buckets and date/amount features here.
-    clean_df = df.copy()
+    df = load_parquet(source_key)
+    logger.info("Loaded %s: %d rows", source_key, len(df))
 
+    clean_df = clean_sba_data(df)
     save_parquet(clean_df, "task_3/clean.parquet")
     logger.info("Saved task_3/clean.parquet to MinIO")
 

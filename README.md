@@ -18,7 +18,7 @@
 docker compose up -d --build
 ```
 
-- Airflow UI: http://localhost:8080 (`admin` / `admin`), DAG `sba_loan_pipeline`.
+- Airflow UI: http://localhost:8081 (`admin` / `admin`), DAG `sba_loan_pipeline` (порт 8080 на машине был занят, поэтому проброшен 8081).
 - MinIO Console: http://localhost:9001 (`minioadmin` / `minioadmin`), бакет `pipeline`.
 
 После изменения кода в `scripts/` или `dags/` перезапуск контейнеров не обязателен (папки смонтированы как volumes), но можно выполнить:
