@@ -186,12 +186,30 @@ def run() -> None:
     logger.info("Колонка LowDoc")
     df = delete_by_mask(bad_LowDoc_mask, df)
 
-    bad_MIS_Status_mask = (df['MIS_Status'] != 'CHGOFF') & (df['MIS_Status'] != 'P I F')
-    logger.info("Колонка MIS_Status")
-    df = delete_by_mask(bad_MIS_Status_mask, df)
 
     logger.info(f"Данные почищены:\nБыло значений:{start_value_counts}\n Стало:{len(df)}\n Удалено: {(start_value_counts-len(df))/start_value_counts*100}%")
 
+    for source_col, bucket_col in [
+        ("Term", "term_bucket"),
+        ("NoEmp", "emp_bucket"),
+        ("DisbursementGross_num", "disbursement_bucket"),
+        ("GrAppv_num", "approved_amount_bucket"),
+    ]:
+        quantiles = df[source_col].quantile([0, 0.2, 0.4, 0.6, 0.8, 1]).tolist()
+        df[bucket_col] = pd.qcut(df[source_col], q=5, labels=False, duplicates="drop").astype("int8")
+        logger.info("Бакеты %s (квантили %s): %s", bucket_col, quantiles, df[bucket_col].value_counts().sort_index().to_dict())
+
+    df["is_default"] = (df["MIS_Status"] == "CHGOFF").astype("int8")
+    df["is_charged_off"] = (df["MIS_Status"] == "CHGOFF").astype("int8")
+    df["is_paid_off"] = (df["MIS_Status"] == "P I F").astype("int8")
+    df["is_active"] = ((df["MIS_Status"] != "P I F") & (df["MIS_Status"] != "CHGOFF")).astype("int8")
+    logger.info(
+        "Доля дефолта: %.4f, доля погашенных: %.4f",
+        df["is_default"].mean(),
+        df["is_paid_off"].mean(),
+    )
+
+    logger.info("Пропуски по колонкам:\n%s", df.isnull().sum().to_string())
 
     save_parquet(df, "task_1/raw.parquet")
     logger.info("Saved task_1/raw.parquet to MinIO")
