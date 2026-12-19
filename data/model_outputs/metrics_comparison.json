@@ -1,0 +1,26 @@
+[
+  {
+    "scenario": "raw_before_cleaning",
+    "roc_auc": 0.6789888968874607,
+    "pr_auc": 0.13107075278040284,
+    "n_train": 863046,
+    "n_test": 33315,
+    "test_default_rate": 0.08722797538646256
+  },
+  {
+    "scenario": "base_features_after_cleaning",
+    "roc_auc": 0.6755705089391867,
+    "pr_auc": 0.12897860355393886,
+    "n_train": 863046,
+    "n_test": 33315,
+    "test_default_rate": 0.08722797538646256
+  },
+  {
+    "scenario": "stage1_clean_features",
+    "roc_auc": 0.7373833230314032,
+    "pr_auc": 0.16048483306562816,
+    "n_train": 863046,
+    "n_test": 33315,
+    "test_default_rate": 0.08722797538646256
+  }
+]
