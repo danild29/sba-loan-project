@@ -1,15 +1,13 @@
-from zipfile import ZipFile
-
-import pandas as pd
-
 from common import get_logger
 from enrichment import (
-    BEA,
-    _read_fred,
-    _read_source,
+    add_economic_buckets,
+    add_fed_rate_features,
+    add_income_features,
+    add_unemployment_features,
     load_fed_rate,
     load_income,
     load_unemployment,
+    load_us_unemployment,
     merge_fed_rate,
     merge_income,
     merge_unemployment,
@@ -29,7 +27,7 @@ def log_dataset(name, df):
     logger.info(SEPARATOR)
 
 
-def fill_missing_indicators(df: pd.DataFrame) -> pd.DataFrame:
+def fill_missing_indicators(df, us_rates, us_income):
     """Заполняет пропуски в показателях штата данными по США за тот же период.
 
     Флаг *_is_estimated равен 1 только там, где подставлено значение по стране.
@@ -41,35 +39,19 @@ def fill_missing_indicators(df: pd.DataFrame) -> pd.DataFrame:
 
     # Если штат неизвестен или месяц раньше января 1976 года, берём безработицу по США.
     if missing_unemployment.any():
-        rates = _read_fred("unrate.csv", ["UNRATE"], refresh=False)
-        log_dataset("BLS — безработица по США, %", rates)
-
+        rates = us_rates.set_index("month")
         months = df.loc[missing_unemployment, "ApprovalDate_dt"].dt.to_period("M") - 2
-        values = months.astype(str).map(rates.set_index("month")["UNRATE"])
+        months = months.astype(str)
+        values = months.map(rates["us_unemployment_pct"])
         df.loc[missing_unemployment, "state_unemployment_pct"] = values
+        df.loc[missing_unemployment, "unemployment_change_12m"] = months.map(rates["unemployment_change_12m"])
 
-    # Берём доход по США из строки GeoFIPS 00000. Простое среднее по штатам
-    # не учитывало бы разницу в численности населения.
     if missing_income.any():
-        source = _read_source("SAINC.zip", BEA, refresh=False)
-        with ZipFile(source) as archive:
-            name, = [s for s in archive.namelist() if s.startswith("SAINC1__ALL_AREAS_")
-                     and s.endswith(".csv")]
-            with archive.open(name) as file:
-                data = pd.read_csv(file, dtype=str, skipinitialspace=True,
-                                   encoding="latin1", na_values=["(NA)"])
-        usa = data.loc[
-            (data["GeoFIPS"] == "00000") & (data["LineCode"] == "3") & (data["Unit"] == "Dollars")
-        ]
-        if len(usa) != 1:
-            raise ValueError("В SAINC1 ожидается одна строка дохода на душу населения США")
-
-        income_by_year = pd.to_numeric(usa.filter(regex=r"^\d{4}$").iloc[0])
-        income_by_year.index = income_by_year.index.astype(int)
-        log_dataset("BEA — доход на душу населения США, USD",
-                    income_by_year.rename_axis("year").reset_index(name="us_pcpi_usd"))
+        income_by_year = us_income.set_index("year")
         years = df.loc[missing_income, "ApprovalDate_dt"].dt.year - 2
-        df.loc[missing_income, "state_pcpi_usd"] = years.map(income_by_year)
+        values = years.map(income_by_year["us_pcpi_usd"])
+        df.loc[missing_income, "state_pcpi_usd"] = values
+        df.loc[missing_income, "income_growth_pct"] = years.map(income_by_year["income_growth_pct"])
 
     logger.info("Заполнение пропусков общенациональными показателями")
     for column, missing, flag in [
@@ -85,6 +67,11 @@ def fill_missing_indicators(df: pd.DataFrame) -> pd.DataFrame:
             df[flag] = filled.astype("int8")
         logger.info("%s | пропусков было %d, заполнено по США %d, осталось %d",
                     column, missing.sum(), filled.sum(), df[column].isna().sum())
+
+    # При подстановке сравниваем показатель США с ним же. Флаги помогают
+    # отличить эти 0 п.п. и 1 от реальных совпадений штата со страной.
+    df.loc[df["unemployment_is_estimated"].eq(1), "unemployment_vs_us"] = 0.0
+    df.loc[df["income_is_estimated"].eq(1), "income_vs_us"] = 1.0
     return df
 
 
@@ -101,8 +88,19 @@ def run() -> None:
     fed_rate = load_fed_rate()
     log_dataset("ФРС — эффективная ставка по федеральным фондам, %", fed_rate)
 
+    us_rates = load_us_unemployment()
+    log_dataset("BLS — безработица по США, %", us_rates)
+    us_income = load_income(national=True)
+    log_dataset("BEA — доход на душу населения США, USD", us_income)
+
     unemployment = unemployment.dropna(subset=["state_unemployment_pct"])
     income = income.dropna(subset=["state_pcpi_usd"])
+
+    # Считаем годовые изменения до объединения. В кредитах один месяц
+    # встречается много раз, а в статистике штата ему соответствует одна строка.
+    unemployment, us_rates = add_unemployment_features(unemployment, us_rates)
+    income, us_income = add_income_features(income, us_income)
+    fed_rate = add_fed_rate_features(fed_rate)
 
     df = merge_unemployment(df, unemployment)
     df = merge_income(df, income)
@@ -115,11 +113,28 @@ def run() -> None:
             raise ValueError(f"Нет совпадений для {column}")
         logger.info("%s: %d из %d (%.3f%%)", column, matches, len(df), 100 * matches / len(df))
 
-    df = fill_missing_indicators(df)
+    df = fill_missing_indicators(df, us_rates, us_income)
+    features = [
+        "unemployment_change_12m", "fed_rate_change_12m", "income_growth_pct",
+        "unemployment_vs_us", "income_vs_us",
+    ]
+    log_dataset("Новые экономические признаки", df[features])
+    no_history = (
+        df["unemployment_change_12m"].isna()
+        & df["state_unemployment_pct"].notna()
+        & df["unemployment_is_estimated"].eq(0)
+    )
+    logger.info("Нет годовой истории безработицы по штату: %d кредитов", no_history.sum())
+    logger.info("Бакеты по квантилям от низких значений к высоким, нумерация с 0")
+    df = add_economic_buckets(df)
+    logger.info(SEPARATOR)
 
-    save_parquet(unemployment, "task_2/sources/state_unemployment_pct.parquet")
-    save_parquet(income, "task_2/sources/state_pcpi_usd.parquet")
-    save_parquet(fed_rate, "task_2/sources/fed_funds_pct.parquet")
+    for source, keys, column in [
+        (unemployment, ["month", "State"], "state_unemployment_pct"),
+        (income, ["State", "year"], "state_pcpi_usd"),
+        (fed_rate, ["month"], "fed_funds_pct"),
+    ]:
+        save_parquet(source[keys + [column]], f"task_2/sources/{column}.parquet")
     save_parquet(df, "task_2/enriched.parquet")
     logger.info("Сохранён task_2/enriched.parquet: %d строк, %d столбцов", *df.shape)
 

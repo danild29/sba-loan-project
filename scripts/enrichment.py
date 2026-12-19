@@ -85,8 +85,8 @@ def load_unemployment(refresh=False):
     return df
 
 
-def load_income(refresh=False):
-    """BEA — годовой доход на душу населения по штатам, доллары США."""
+def load_income(refresh=False, *, national=False):
+    """BEA — годовой доход на душу населения по штатам или по США."""
     source = _read_source("SAINC.zip", BEA, refresh)
     with ZipFile(source) as archive:
         name, = [s for s in archive.namelist() if s.startswith("SAINC1__ALL_AREAS_")
@@ -94,12 +94,12 @@ def load_income(refresh=False):
         with archive.open(name) as file:
             data = pd.read_csv(file, dtype=str, skipinitialspace=True, encoding="latin1", na_values=["(NA)"])
 
-    # В SAINC1 код 3 означает доход на душу населения. Фильтр по State исключает
-    # сводные строки по регионам и стране.
-    data["State"] = data["GeoFIPS"].map({code + "000": state for code, state in FIPS.items()})
+    # GeoFIPS 00000 — доход по всей стране с учётом численности населения штатов.
+    areas = {"00000": "US"} if national else {code + "000": state for code, state in FIPS.items()}
+    data["State"] = data["GeoFIPS"].map(areas)
     rows = data.loc[(data["LineCode"] == "3") & (data["Unit"] == "Dollars") & data["State"].notna()]
-    if len(rows) != len(FIPS) or set(rows["State"]) != set(FIPS.values()):
-        raise ValueError("В SAINC1 ожидается по одному ряду дохода на каждый штат и DC")
+    if len(rows) != len(areas) or set(rows["State"]) != set(areas.values()):
+        raise ValueError("В SAINC1 ожидается один ряд дохода на каждую выбранную территорию")
 
     years = [col for col in rows.columns if col.isdigit() and len(col) == 4]
     df = rows.melt(id_vars=["GeoFIPS", "State"], value_vars=years, var_name="year", value_name="state_pcpi_usd")
@@ -108,13 +108,84 @@ def load_income(refresh=False):
     if df["state_pcpi_usd"].isna().all() or (df["state_pcpi_usd"] <= 0).any():
         raise ValueError("Некорректные значения дохода BEA")
     _cache_download("SAINC.zip", source)
-    return df.sort_values(["GeoFIPS", "year"], ignore_index=True).drop(columns="GeoFIPS")
+    df = df.sort_values(["GeoFIPS", "year"], ignore_index=True).drop(columns="GeoFIPS")
+    if national:
+        return df[["year", "state_pcpi_usd"]].rename(columns={"state_pcpi_usd": "us_pcpi_usd"})
+    return df
+
+
+def load_us_unemployment(refresh=False):
+    """Уровень безработицы по США за месяц, %."""
+    df = _read_fred("unrate.csv", ["UNRATE"], refresh)
+    return df.rename(columns={"UNRATE": "us_unemployment_pct"})
 
 
 def load_fed_rate(refresh=False):
     """ФРС — среднемесячная эффективная ставка по федеральным фондам, %."""
     df = _read_fred("fedfunds.csv", ["FEDFUNDS"], refresh)
     return df[["month", "FEDFUNDS"]].rename(columns={"FEDFUNDS": "fed_funds_pct"})
+
+
+def _year_ago(df, period, column):
+    # Сдвигаем даты на год вперёд, чтобы к ноябрю 2006 года присоединить ноябрь 2005-го.
+    # Если в ряду пропущен месяц, diff(12) мог бы сравнить разные месяцы.
+    keys = ["State", period] if "State" in df else [period]
+    previous = df[keys + [column]].copy()
+    if period == "month":
+        previous[period] = (pd.PeriodIndex(previous[period], freq="M") + 12).astype(str)
+    else:
+        previous[period] += 1
+    matched = pd.merge(df[keys], previous, on=keys, how="left", validate="one_to_one")
+    return matched[column].to_numpy()
+
+
+def add_unemployment_features(unemployment, us_rates):
+    """Изменение за год и отклонение от уровня США в процентных пунктах."""
+    for table, column in [(unemployment, "state_unemployment_pct"), (us_rates, "us_unemployment_pct")]:
+        last_year = _year_ago(table, "month", column)
+        table["unemployment_change_12m"] = (table[column] - last_year).round(4)
+
+    national = unemployment["month"].map(us_rates.set_index("month")["us_unemployment_pct"])
+    unemployment["unemployment_vs_us"] = (unemployment["state_unemployment_pct"] - national).round(4)
+    return unemployment, us_rates
+
+
+def add_income_features(income, us_income):
+    """Рост номинального дохода за год в процентах и отношение к доходу по США."""
+    for table, column in [(income, "state_pcpi_usd"), (us_income, "us_pcpi_usd")]:
+        last_year = _year_ago(table, "year", column)
+        table["income_growth_pct"] = (table[column] / last_year - 1) * 100
+
+    national = income["year"].map(us_income.set_index("year")["us_pcpi_usd"])
+    income["income_vs_us"] = income["state_pcpi_usd"] / national
+    return income, us_income
+
+
+def add_fed_rate_features(fed_rate):
+    """Изменение ставки ФРС за 12 месяцев в процентных пунктах."""
+    last_year = _year_ago(fed_rate, "month", "fed_funds_pct")
+    fed_rate["fed_rate_change_12m"] = (fed_rate["fed_funds_pct"] - last_year).round(4)
+    return fed_rate
+
+
+def add_economic_buckets(df):
+    """Делим кредиты на пять примерно равных групп, от низких значений к высоким."""
+    # Доход сравниваем с уровнем США за тот же год, чтобы можно было сопоставить разные годы.
+    for column, bucket in [
+        ("state_unemployment_pct", "unemployment_bucket"),
+        ("income_vs_us", "income_bucket"),
+        ("fed_funds_pct", "fed_rate_bucket"),
+    ]:
+        # Одинаковые значения оставляем вместе, поэтому размеры групп могут отличаться.
+        groups, edges = pd.qcut(df[column], q=5, labels=False, retbins=True, duplicates="drop")
+        if len(edges) == 1:
+            groups.loc[df[column].notna()] = 0
+        df[bucket] = groups.astype("Int8")
+        counts = df[bucket].value_counts(dropna=False).sort_index()
+        counts = counts[counts > 0]
+        summary = pd.DataFrame({"кредитов": counts, "доля, %": (counts / len(df) * 100).round(2)})
+        logger.info("%s по %s | границы %s\n%s", bucket, column, edges.round(6).tolist(), summary.to_string())
+    return df
 
 
 # Статистику публикуют с задержкой. Для кредита, одобренного в январе 2007 года,
@@ -131,7 +202,8 @@ def merge_unemployment(df, unemployment):
     merged = pd.merge(keys, unemployment, on=["State", "month"], how="left", validate="many_to_one")
 
     # После левого объединения порядок кредитов сохраняется, но индекс может измениться.
-    df["state_unemployment_pct"] = merged["state_unemployment_pct"].to_numpy()
+    for column in ["state_unemployment_pct", "unemployment_change_12m", "unemployment_vs_us"]:
+        df[column] = merged[column].to_numpy()
     return df
 
 
@@ -142,7 +214,8 @@ def merge_income(df, income):
         "year": df["ApprovalDate_dt"].dt.year - 2,
     })
     merged = pd.merge(keys, income, on=["State", "year"], how="left", validate="many_to_one")
-    df["state_pcpi_usd"] = merged["state_pcpi_usd"].to_numpy()
+    for column in ["state_pcpi_usd", "income_growth_pct", "income_vs_us"]:
+        df[column] = merged[column].to_numpy()
     return df
 
 
@@ -152,11 +225,13 @@ def merge_fed_rate(df, fed_rate):
     keys = pd.DataFrame({"month": month.astype(str)})
     merged = pd.merge(keys, fed_rate, on="month", how="left", validate="many_to_one")
     df["fed_funds_pct"] = merged["fed_funds_pct"].to_numpy()
+    df["fed_rate_change_12m"] = merged["fed_rate_change_12m"].to_numpy()
     return df
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     load_unemployment(refresh=True)
+    load_us_unemployment(refresh=True)
     load_income(refresh=True)
     load_fed_rate(refresh=True)
